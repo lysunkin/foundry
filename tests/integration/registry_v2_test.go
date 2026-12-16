@@ -79,13 +79,22 @@ func TestIntegration_Blob_MonolithicRoundTrip(t *testing.T) {
 		t.Errorf("Content-Type = %q, want application/octet-stream", resp.Header.Get("Content-Type"))
 	}
 
-	// DELETE.
+	// DELETE blob is not supported (blobs are global; use GC).
+	// The blob must still be readable after the rejected call.
 	resp = rs.do(t, http.MethodDelete, fmt.Sprintf("/v2/%s/blobs/%s", repo, d), nil, nil)
-	mustStatus(t, resp, http.StatusAccepted)
+	mustStatus(t, resp, http.StatusMethodNotAllowed)
+	var errBody struct {
+		Errors []struct{ Code string } `json:"errors"`
+	}
+	json.Unmarshal(readBody(t, resp), &errBody)
+	if len(errBody.Errors) == 0 || errBody.Errors[0].Code != "UNSUPPORTED" {
+		t.Errorf("expected UNSUPPORTED, got %+v", errBody.Errors)
+	}
 
-	// HEAD — gone.
+	// HEAD — blob must survive the rejected DELETE.
 	resp = rs.do(t, http.MethodHead, fmt.Sprintf("/v2/%s/blobs/%s", repo, d), nil, nil)
-	mustStatus(t, resp, http.StatusNotFound)
+	mustStatus(t, resp, http.StatusOK)
+	readBody(t, resp)
 }
 
 // ---------------------------------------------------------------------------

@@ -57,6 +57,9 @@ type WebMetadata interface {
 type BlobStore interface {
 	Get(digest string) (io.ReadSeekCloser, int64, error)
 	Exists(digest string) (bool, error)
+	// Touch updates a blob's modification time to now so the GC grace period
+	// protects it from collection. Returns ErrBlobNotFound if absent.
+	Touch(digest string) error
 	Delete(digest string) error
 	PutVerified(ctx context.Context, r io.Reader, expected string) (int64, error)
 	PutAt(digest, tempPath string, expectedSize int64) error

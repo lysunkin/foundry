@@ -86,19 +86,30 @@ func TestBlob_GetFound(t *testing.T) {
 	}
 }
 
-func TestBlob_Delete(t *testing.T) {
+// DELETE blob is intentionally unsupported: blobs are global and shared across
+// repositories. The endpoint returns 405 UNSUPPORTED and must not remove the
+// file — callers must use GC instead.
+func TestBlob_Delete_Unsupported(t *testing.T) {
 	ts := newTestServer(t)
 	data := []byte("delete me")
 	d, _, _ := ts.blobs.Put(t.Context(), bytes.NewReader(data))
 	ts.svc.SaveBlob(t.Context(), d, int64(len(data)))
 
 	rr := ts.do(t, http.MethodDelete, "/v2/myrepo/blobs/"+d, nil, nil)
-	mustStatus(t, rr, http.StatusAccepted)
+	mustStatus(t, rr, http.StatusMethodNotAllowed)
 
-	// Blob should be gone from filesystem.
+	var errResp struct {
+		Errors []struct{ Code string } `json:"errors"`
+	}
+	decodeJSON(t, rr, &errResp)
+	if len(errResp.Errors) == 0 || errResp.Errors[0].Code != "UNSUPPORTED" {
+		t.Errorf("expected UNSUPPORTED error, got %s", rr.Body.String())
+	}
+
+	// Blob must survive the rejected DELETE.
 	ok, _ := ts.blobs.Exists(d)
-	if ok {
-		t.Error("blob should be gone after DELETE")
+	if !ok {
+		t.Error("blob must not be removed by a rejected DELETE")
 	}
 }
 

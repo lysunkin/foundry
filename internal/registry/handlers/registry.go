@@ -60,10 +60,13 @@ func (h *RegistryHandler) Mount(r chi.Router) {
 				http.MethodDelete: h.withName(h.uploadSession(h.deleteUpload)),
 			}},
 			// HEAD and GET share a handler; ServeContent omits the body for HEAD.
+			// DELETE is not supported: blobs are stored globally and shared across
+			// repositories. Deleting by digest without a cross-repo reference check
+			// would corrupt every repository that references the blob. Use GC instead.
 			route{marker: "/blobs/", tailParam: "digest", methods: map[string]http.HandlerFunc{
 				http.MethodHead:   h.withName(h.getBlob),
 				http.MethodGet:    h.withName(h.getBlob),
-				http.MethodDelete: h.withName(h.deleteBlob),
+				http.MethodDelete: h.withName(h.deleteBlobUnsupported),
 			}},
 			route{marker: "/manifests/", tailParam: "reference", methods: map[string]http.HandlerFunc{
 				http.MethodHead:   h.withName(h.getManifest),
@@ -188,30 +191,19 @@ func (h *RegistryHandler) getBlob(w http.ResponseWriter, r *http.Request, name s
 	http.ServeContent(w, r, "", time.Time{}, rc)
 }
 
-func (h *RegistryHandler) deleteBlob(w http.ResponseWriter, r *http.Request, name string) {
-	digest, ok := h.digestParam(w, r)
-	if !ok {
+// deleteBlobUnsupported returns 405 UNSUPPORTED for DELETE /v2/<name>/blobs/<digest>.
+//
+// Blobs are stored globally and deduplicated across all repositories. A
+// per-request DELETE has no way to check whether any other repository still
+// references the digest, so it would silently corrupt images in every other
+// repository that uses the same layer. GC (POST /api/gc) is the only safe
+// reclaimer: it holds gcLock and cross-checks all manifests before deleting.
+func (h *RegistryHandler) deleteBlobUnsupported(w http.ResponseWriter, r *http.Request, name string) {
+	if _, ok := h.digestParam(w, r); !ok {
 		return
 	}
-	err := h.blobs.Delete(digest)
-	if err != nil && !errors.Is(err, storage.ErrBlobNotFound) {
-		serverError(w, r, err)
-		return
-	}
-	known, dbErr := h.repo.BlobExists(r.Context(), digest)
-	if dbErr != nil {
-		serverError(w, r, dbErr)
-		return
-	}
-	if errors.Is(err, storage.ErrBlobNotFound) && !known {
-		registryError(w, http.StatusNotFound, oci.ErrCodeBlobUnknown, "blob unknown to registry")
-		return
-	}
-	if err := h.repo.DeleteBlob(r.Context(), digest); err != nil {
-		serverError(w, r, err)
-		return
-	}
-	w.WriteHeader(http.StatusAccepted)
+	registryError(w, http.StatusMethodNotAllowed, oci.ErrCodeUnsupported,
+		"blob deletion is not supported; use GC to reclaim unreferenced blobs")
 }
 
 // --------------------------------------------------------------------------
@@ -241,6 +233,13 @@ func (h *RegistryHandler) startUpload(w http.ResponseWriter, r *http.Request, na
 				if _, err := h.repo.EnsureRepository(r.Context(), name); err != nil {
 					serverError(w, r, err)
 					return
+				}
+				// Refresh the blob's mtime so the GC grace period starts
+				// from now. Without this, a blob that happens to be old on
+				// disk could be swept by a concurrent GC run before the
+				// client pushes the manifest that references it.
+				if err := h.blobs.Touch(mount); err != nil {
+					slog.WarnContext(r.Context(), "mount: touch blob mtime", "digest", mount, "err", err)
 				}
 				w.Header().Set("Location", fmt.Sprintf("/v2/%s/blobs/%s", name, mount))
 				w.Header().Set("Docker-Content-Digest", mount)
@@ -307,7 +306,11 @@ func (h *RegistryHandler) monolithicPush(w http.ResponseWriter, r *http.Request,
 		serverError(w, r, err)
 		return
 	}
-	if err := h.repo.SaveBlob(r.Context(), digest, size); err != nil {
+	// Use WithoutCancel: the file is already committed to disk. If the
+	// client disconnects between PutVerified and SaveBlob the blob would
+	// exist on disk without a DB row, making it invisible to GC mark and
+	// stranding the bytes until the next GC sweep's disk walk.
+	if err := h.repo.SaveBlob(context.WithoutCancel(r.Context()), digest, size); err != nil {
 		serverError(w, r, err)
 		return
 	}
@@ -458,7 +461,10 @@ func (h *RegistryHandler) putUpload(w http.ResponseWriter, r *http.Request, name
 	}
 	h.discardUpload(r.Context(), id)
 
-	if err := h.repo.SaveBlob(r.Context(), digest, offset); err != nil {
+	// Use WithoutCancel: the file is already committed to disk by PutAt.
+	// A cancelled context here would leave the blob on disk without a DB
+	// row, stranding it until the next GC disk walk.
+	if err := h.repo.SaveBlob(context.WithoutCancel(r.Context()), digest, offset); err != nil {
 		serverError(w, r, err)
 		return
 	}
