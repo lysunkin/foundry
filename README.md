@@ -23,9 +23,9 @@ A local Docker/OCI container registry in a single Go binary.
 
 > **Security:** authentication is **off by default**, and there is no TLS.
 > Without `-auth-htpasswd`, anyone who can reach the port can push, pull and
-> **delete**. Enable [authentication](#authentication), and bind to loopback
-> (`-addr 127.0.0.1:8080`) or put a TLS-terminating proxy in front when the
-> network is not trusted.
+> delete manifests and repositories. Enable [authentication](#authentication),
+> and bind to loopback (`-addr 127.0.0.1:8080`) or put a TLS-terminating
+> proxy in front when the network is not trusted.
 
 ## Quick Start
 
@@ -185,7 +185,7 @@ cancels the request; for `gc` the server then stops collecting.
 | GET    | /v2/ | Ping / version check |
 | GET    | /v2/_catalog?n=&last= | List repositories (paginated, `Link` header) |
 | HEAD/GET | /v2/{name}/blobs/{digest} | Blob existence / download (`Range` supported) |
-| DELETE | /v2/{name}/blobs/{digest} | Delete blob |
+| DELETE | /v2/{name}/blobs/{digest} | Not supported — returns 405 `UNSUPPORTED`. Blobs are shared across repositories; use `POST /api/gc` to reclaim unreferenced ones |
 | POST   | /v2/{name}/blobs/uploads/ | Start upload; `?digest=` for monolithic, `?mount=&from=` to mount |
 | GET    | /v2/{name}/blobs/uploads/{uuid} | Upload status |
 | PATCH  | /v2/{name}/blobs/uploads/{uuid} | Append chunk (`Content-Range` checked) |
@@ -223,6 +223,11 @@ manifest/index, Docker manifest v2/list, Docker schema 1.
 GC deletes a blob (file + DB row) when **no manifest in any repository
 references it** and it is older than `-gc-grace`. Notes:
 
+- The grace period protects blobs from being swept while a push is in
+  progress (layers are uploaded before the manifest that references them).
+  It also covers re-uploads of an already-present blob and cross-repository
+  mounts: in both cases the blob's modification time is refreshed so GC
+  treats it as fresh.
 - Deleting a tag does **not** make its manifest's blobs collectable: untagged
   manifests are kept. Delete the manifest (`regctl delete repo@sha256:…`) or
   the repository to release them.
@@ -305,20 +310,39 @@ time() - foundry_gc_last_success_timestamp_seconds
 ## Architecture
 
 ```
-┌───────────────────────────────────┐
-│           Go HTTP Server          │
-│   Registry API + Web UI + CLI API │
-└────────────┬──────────────────────┘
-             │
-      ┌──────┴──────┐
-      ▼             ▼
-┌──────────┐  ┌────────────────┐
-│  SQLite  │  │ Blob Filesystem│
-│ Metadata │  │  data/blobs/   │
-└──────────┘  └────────────────┘
+┌───────────────────────────────────────────────────────┐
+│                    Go HTTP Server                     │
+│         Registry API (/v2) + Admin API (/api)         │
+│          Web UI (/ui) + Static assets (/static)       │
+└───────────────────┬───────────────────────────────────┘
+                    │
+         ┌──────────┼──────────┐
+         ▼          ▼          ▼
+  ┌──────────┐  ┌───────┐  ┌──────────────────┐
+  │  SQLite  │  │ Blobs │  │  auth / logging  │
+  │ Metadata │  │  FS   │  │  metrics         │
+  └──────────┘  └───────┘  └──────────────────┘
 ```
 
-Everything runs in one process. `data/` is the only state:
+Package layout:
+
+```
+cmd/registry    — wiring, flags, http.Server lifecycle
+cmd/regctl      — CLI (talks to /api only)
+internal/
+  registry/
+    handlers/   — HTTP: routing, /v2, /api, /ui
+    services/   — metadata CRUD, manifest validation, GC
+    storage/    — blob store, upload store (filesystem)
+  db/           — SQLite open + migrations
+  auth/         — htpasswd loader and verifier
+  logging/      — slog handler builder
+  metrics/      — Prometheus registry and instruments
+  oci/          — spec constants and validators (no imports)
+  model/        — plain data structs
+  ui/           — per-page html/template sets
+web/            — embedded static assets
+```
 
 ```
 data/
@@ -327,8 +351,11 @@ data/
 └── uploads/<uuid>.upload  in-progress chunked uploads
 ```
 
-Back up by stopping the server and running `cp -r data/ backup/`. Copying while
-the server runs can capture an inconsistent SQLite WAL.
+Everything runs in one process. `data/` is the only state.
+
+**Backup:** stop the server and copy `data/` before upgrading to a new binary.
+Copying while the server is running can capture an inconsistent SQLite WAL.
+Migrations are forward-only; there is no rollback path.
 
 ## Development
 
