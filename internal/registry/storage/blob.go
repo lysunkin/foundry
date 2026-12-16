@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -144,7 +145,10 @@ func (s *FilesystemBlobStore) PutAt(digest string, tempPath string, expectedSize
 }
 
 // commit moves src (size bytes, already accounted) to digest's path, or
-// removes it if the blob is already stored.
+// removes it if the blob is already stored and refreshes its mtime so the GC
+// grace period protects it from collection (the same grace period that
+// protects freshly uploaded blobs also applies to re-uploads and mounts of an
+// already-present blob).
 func (s *FilesystemBlobStore) commit(src, digest string, size int64) error {
 	dest, err := s.blobPath(digest)
 	if err != nil {
@@ -154,7 +158,13 @@ func (s *FilesystemBlobStore) commit(src, digest string, size int64) error {
 		return fmt.Errorf("blob mkdir: %w", err)
 	}
 	// Already present — deduplicate (content is identical by definition).
+	// Touch the destination so GC's grace period starts from now, protecting
+	// a client that re-uploads a layer before pushing its manifest.
 	if _, err := os.Stat(dest); err == nil {
+		now := time.Now()
+		if terr := os.Chtimes(dest, now, now); terr != nil {
+			slog.Debug("blob commit: chtimes on dedup", "digest", digest, "err", terr)
+		}
 		return s.usage.removeFile(src, size)
 	}
 	if err := os.Rename(src, dest); err != nil {
@@ -211,6 +221,25 @@ func (s *FilesystemBlobStore) Exists(digest string) (bool, error) {
 	default:
 		return false, err
 	}
+}
+
+// Touch updates the modification time of an existing blob to now. This keeps
+// the blob inside the GC grace window when a client mounts or re-uploads a
+// blob that is already on disk — the same protection the grace period gives
+// to freshly written blobs. Returns ErrBlobNotFound if the blob is absent.
+func (s *FilesystemBlobStore) Touch(digest string) error {
+	path, err := s.blobPath(digest)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	if err := os.Chtimes(path, now, now); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrBlobNotFound
+		}
+		return err
+	}
+	return nil
 }
 
 // Delete removes a blob. Returns ErrBlobNotFound if it does not exist.

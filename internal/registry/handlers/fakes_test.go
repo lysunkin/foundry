@@ -67,6 +67,7 @@ var _ handlers.BlobStore = fakeBlobs{}
 
 func (f fakeBlobs) Get(string) (io.ReadSeekCloser, int64, error) { return nil, 0, f.err }
 func (f fakeBlobs) Exists(string) (bool, error)                  { return false, f.err }
+func (f fakeBlobs) Touch(string) error                           { return f.err }
 func (f fakeBlobs) Delete(string) error                          { return f.err }
 func (f fakeBlobs) PutVerified(context.Context, io.Reader, string) (int64, error) {
 	return 0, f.err

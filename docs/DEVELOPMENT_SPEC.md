@@ -11,27 +11,40 @@ and the engineering rules for changing it. §9 records the defects found in the
 review and how each was resolved. §10 is the prioritized roadmap. §11 lists
 post-MVP stretch goals.
 
+**ID key:** roadmap items use R-numbers (R1–R12), stretch goals use S-numbers
+(S1–S4), data-model invariants use D-numbers (D1–D8) and F-numbers (F1–F4),
+and §9 defect rows are numbered sequentially (#1–#27).
+
 ---
 
 ## 1. Goals and non-goals
 
+Foundry is a local OCI registry: a single binary that stores images in a plain
+directory and serves them to Docker, crane, and other standard clients with no
+external infrastructure.
+
 **Goals**
 
-1. A single-binary, zero-dependency (no external DB, no Node) OCI registry for
-   local development and small trusted networks.
+1. A single-binary, no-external-service OCI registry for local development and
+   small trusted networks. The only runtime dependencies are the Go standard
+   library and `modernc.org/sqlite` (pure-Go SQLite; no cgo, no separate
+   database process).
 2. Interoperate with standard clients (Docker, containerd, Podman, crane, oras)
    via the OCI Distribution Spec v1.1 *pull*, *push* and *content management*
-   categories.
+   categories. CI coverage exists for Docker and crane; Podman and containerd
+   are not currently verified in CI.
 3. Make state trivially inspectable and backed up: everything lives in `data/`.
 4. Provide an admin API, CLI and server-rendered web UI for browsing and cleanup.
 
 **Non-goals (for now)**
 
 - Multi-tenant or internet-facing deployment. Authentication is optional
-  single-role Basic auth (§6.3); there is no per-repository authorization
-  (R10) and no TLS.
+  single-role Basic auth (§6.4); there is no per-repository authorization
+  (see R10) and no TLS.
 - Horizontal scaling: exactly one process owns a `data/` directory.
 - Pull-through caching / mirroring.
+- Container image or Kubernetes packaging (Dockerfile, Helm chart, Kustomize
+  overlay). Foundry is distributed as a binary only.
 
 ---
 
@@ -46,10 +59,13 @@ cmd/registry ──► internal/registry (server wiring, http.Server)
                     │      │      └─► database/sql  ──► SQLite (internal/db, migrations)
                     │      └─► storage  (blob store, upload store) ──► filesystem
                     │
+                    ├─► auth    (htpasswd loader and verifier)
+                    ├─► logging (slog handler builder)
+                    ├─► metrics (Prometheus registry and instruments)
                     └─► ui (per-page html/template sets) + web (static assets)
 
 internal/oci   ── shared spec constants and validators (no dependencies)
-internal/model ── plain data structs
+internal/model ── plain data structs (imported by services, handlers, ui)
 cmd/regctl     ── CLI; talks only to /api over HTTP
 ```
 
@@ -57,9 +73,12 @@ cmd/regctl     ── CLI; talks only to /api over HTTP
 
 - `oci` and `model` import nothing from this module.
 - `storage` must not import `services` or `handlers`.
-- `services` may import `storage` (GC only) and `oci`.
+- `services` may import `storage` (GC only), `oci`, and `model`.
 - `handlers` are the only layer that knows about HTTP status codes and OCI
   error codes. Services return sentinel errors (§5.4).
+- `auth`, `logging`, and `metrics` import only `handlers` (for the
+  `RequestObserver` interface) and standard library packages; they must not
+  import `services` or `storage`.
 - Consumers depend on small interfaces they define themselves (R5), listing
   only the methods they call: `handlers/stores.go` (`RegistryMetadata`,
   `APIMetadata`, `WebMetadata`, `BlobStore`, `UploadStore`, `Collector`) and,
@@ -99,7 +118,7 @@ Connection settings: WAL journal, `foreign_keys=ON`, `busy_timeout=5000`,
 | D5 | Every non-foreign blob referenced by a stored (schema 2) manifest had a `blobs` row when the manifest was stored | `PutManifest` check, inside a transaction |
 | D6 | Every child manifest of a stored index exists in the same repository | `PutManifest` check |
 | D7 | Manifest + tag writes are atomic | Single transaction in `PutManifest` |
-| D8 | Stored manifest `media_type` is one of `oci.IsManifestMediaType` | `PutManifest` (security: §6.3) |
+| D8 | Stored manifest `media_type` is one of `oci.IsManifestMediaType` | `PutManifest` (security: §6.4) |
 
 ### 3.3 Filesystem layout
 
@@ -114,12 +133,16 @@ data/uploads/<id>.upload               chunked upload sessions
 | F1 | A file at `blobs/sha256/xx/<hex>` always hashes to `sha256:<hex>`. Writes go to a temp file, are verified, then atomically renamed |
 | F2 | No path is ever built from a digest or upload ID that failed validation (`oci.ValidDigest`, `storage.ValidUploadID`) |
 | F3 | A failed digest verification never leaves a committed blob behind |
+| F4 | Exactly one process owns a `data/` directory at any time. The server must take an exclusive OS-level lock on `data/.lock` at startup and fail fast if another process already holds it |
 
 ### 3.4 Migrations
 
 - Files live in `internal/db/migrations/NNN_description.sql`, embedded and
   applied in lexical order, each in its own transaction, on startup.
 - **Never edit an applied migration.** Add a new file.
+- Migrations are **forward-only**: there is no rollback path. Stop the server
+  and copy `data/` before upgrading to a new binary. Rolling-deploy rules
+  (expand/contract) do not apply; the server is single-process.
 - Table rebuilds follow the pattern in `002_repo_scoped_manifests.sql`: create
   `*_new`, copy, drop the old table (children first), then rename. `ALTER TABLE
   … RENAME` rewrites FK references automatically.
@@ -145,7 +168,9 @@ by `handlers/routing.go`:
 
 **Known ambiguity:** in `/api/repos/*` and `/ui/repo/*`, a repository whose
 last path component is literally `tags` (e.g. `x/tags`) is shadowed by the
-`/tags` suffix route. `/v2` is not affected. Accepted; revisit if it matters.
+`/tags` suffix route — `GET /api/repos/x/tags` returns that repository's tag
+list rather than treating `tags` as a repository name. `/v2` is not affected.
+Accepted; revisit if it matters.
 
 ---
 
@@ -161,7 +186,7 @@ last path component is literally `tags` (e.g. `x/tags`) is shadowed by the
 | Reference | Contains `:` → digest rules, else tag rules | as above |
 | Upload ID | `[A-Za-z0-9_-]{1,64}` (server issues UUIDs) | 404 `BLOB_UPLOAD_UNKNOWN` |
 | Manifest body | ≤ 4 MiB, valid JSON, schemaVersion 1 or 2, valid descriptor digests | 413 `SIZE_INVALID` / 400 `MANIFEST_INVALID` |
-| Manifest media type | Must satisfy `oci.IsManifestMediaType` | 400 `MANIFEST_INVALID` |
+| Manifest media type | Must satisfy `oci.IsManifestMediaType` (one of the OCI/Docker manifest and index types) | 400 `MANIFEST_INVALID` |
 
 Media type resolution on push: the document's `mediaType` field, else the
 request `Content-Type` (parameters stripped; generic JSON/octet-stream ignored),
@@ -174,7 +199,7 @@ else inferred from shape (`manifests` present → OCI index, otherwise OCI manif
 | `GET /v2/` | 200 `{}` | — |
 | `GET /v2/_catalog?n&last` | 200, `Link: <…>; rel="next"` when truncated | 400 bad `n` |
 | `HEAD/GET blob` | 200 or 206 via `http.ServeContent`; `ETag`, immutable `Cache-Control` | 404 `BLOB_UNKNOWN`. Existence is defined by the **file**, not the DB row |
-| `DELETE blob` | 202, file and row removed | 404 if neither exists |
+| `DELETE blob` | 405 `UNSUPPORTED` | Blobs are global and shared across repositories; a per-request delete has no way to check whether other repositories still reference the digest. Use GC (`POST /api/gc`) to reclaim unreferenced blobs |
 | `POST uploads/?mount=&from=` | 201 if the blob exists (blobs are global) | Otherwise falls through to a new session (202) |
 | `POST uploads/?digest=` | 201 | 400 `DIGEST_INVALID`. Nothing stored on mismatch (F3) |
 | `POST uploads/` | 202, `Location`, `Docker-Upload-UUID` | — |
@@ -194,7 +219,7 @@ Every `/v2` response sets `Docker-Distribution-Api-Version: registry/2.0` and
 
 ### 5.3 Admin API
 
-Unchanged paths (see README). JSON errors are `{"error": "<msg>"}`. GC results
+Paths are listed in [`../README.md#admin-api`](../README.md#admin-api). JSON errors are `{"error": "<msg>"}`. GC results
 use snake_case fields: `scanned_blobs`, `deleted_blobs`, `freed_bytes`,
 `deleted_uploads`, `dry_run`, `errors` (always an array). `?dry_run=true` is
 supported.
@@ -217,18 +242,17 @@ supported.
 
 ### 6.1 Concurrency
 
-| Resource | Mechanism |
-|---|---|
-| SQLite writes | `MaxOpenConns=1` plus `busy_timeout` |
-| Blob commit | Atomic rename. Identical content makes concurrent writers of one digest harmless (no locks) |
-| Upload session | `UploadStore.Lock(id)` around PATCH/PUT |
-| GC vs. manifest writes | `services.gcLock` (RWMutex): GC holds the write lock, `PutManifest` a read lock |
+| Resource | Mechanism | Why |
+|---|---|---|
+| SQLite writes | `MaxOpenConns=1` plus `busy_timeout` | The WAL journal allows concurrent readers, but SQLite's write serialisation is simpler than a connection pool and sufficient for Foundry's single-server write volume |
+| Blob commit | Atomic rename. Identical content makes concurrent writers of one digest harmless (no locks) | Content-addressing guarantees two writers produce the same bytes; last rename wins, harmlessly |
+| Upload session | `UploadStore.Lock(id)` around PATCH/PUT | Prevents two concurrent PATCH requests for the same session from interleaving |
+| GC vs. manifest writes | `services.gcLock` (RWMutex): GC holds the write lock, `PutManifest` a read lock | Without this, GC could sweep a blob between a manifest's reference-check and its DB commit |
 
 ### 6.2 Garbage collection
 
 ```
-lock gcLock (exclusive)
-mark   := ⋃ digests referenced by every manifest in every repository
+lock gcLock (exclusive)mark   := ⋃ digests referenced by every manifest in every repository
 for d in (blobs on disk ∪ blob rows in DB):
     skip if d ∈ mark
     skip if file mtime (or row created_at if no file) is younger than GracePeriod
@@ -239,12 +263,41 @@ remove orphaned blob temp files older than UploadTTL
 
 - Untagged manifests are **retained**, and their blobs stay alive.
 - The grace period covers the push window (layers are uploaded before the
-  manifest that references them). **Residual race:** a client that HEADs an
-  *old* unreferenced blob, skips uploading it, and pushes a manifest after GC
+  manifest that references them). It also covers dedup re-uploads (a client
+  that uploads an already-present layer: the blob's `mtime` is refreshed on
+  commit) and cross-repo mounts (the blob's `mtime` is refreshed on a
+  successful mount). **Residual race:** a client that HEADs an *old*
+  unreferenced blob, skips uploading it, and pushes a manifest after GC
   deleted it will get `MANIFEST_BLOB_UNKNOWN` and must re-push. This is safe
   (no corrupt image is ever stored) and matches distribution/distribution.
 
-### 6.3 Security posture
+### 6.3 Known limits
+
+These are accepted for the current scope; each is a candidate for a future
+roadmap item if it becomes a problem in practice.
+
+- **GC stalls pushes.** `PutManifest` holds `gcLock` as a read lock. GC holds
+  the write lock for its entire mark-and-sweep, so a push arriving during a
+  large GC run waits until it finishes. The wait is not cancellable via context.
+- **Single DB connection serialises all reads.** `MaxOpenConns=1` means that
+  `/readyz` and all reads queue behind a slow write. Under load a delayed
+  readiness probe can flip the server unhealthy.
+- **O(files) startup walk.** `storage.Usage.Init` walks all blobs to compute
+  initial usage. On large stores this delays startup proportionally.
+- **In-memory mark set.** GC holds all referenced digest strings in a `map`
+  during the mark phase. With millions of blobs this may require significant
+  memory.
+- **No TLS.** Foundry is designed for local and trusted-network use where the
+  transport is already secured (loopback, VPN, SSH tunnel). Adding TLS is
+  straightforward but excluded to keep the binary dependency-free and avoid
+  certificate management. Run behind a TLS-terminating proxy for any
+  non-trusted network.
+- **No read/write timeouts.** `ReadTimeout` and `WriteTimeout` are intentionally
+  unset on the `http.Server`; blob uploads and downloads can legitimately take
+  minutes on slow networks. `ReadHeaderTimeout` (10s) guards against
+  slowloris-style connections.
+
+### 6.4 Security posture
 
 - Authentication (R1) is optional and off unless `-auth-htpasswd` is set.
   `handlers.RequireAuth` wraps the whole router:
@@ -277,9 +330,9 @@ remove orphaned blob temp files older than UploadTTL
   a cross-site form cannot set without a CORS preflight.
 - Resource limits: manifest body 4 MiB; `ReadHeaderTimeout` 10s,
   `MaxHeaderBytes` 1 MiB; optional `-max-blob-size` and `-storage-quota`
-  (both off by default, see §6.8).
+  (both off by default, see §6.9).
 
-### 6.4 Web UI
+### 6.5 Web UI
 
 - `ui.Load` builds **one template set per page** (page + `base.html` +
   shared partials). A single shared set made every page render the
@@ -295,7 +348,7 @@ remove orphaned blob temp files older than UploadTTL
   Templates must not load assets from other origins
   (`TestTemplatesHaveNoExternalAssets`).
 
-### 6.5 Configuration
+### 6.6 Configuration
 
 | Flag / env | Default | Purpose |
 |---|---|---|
@@ -319,7 +372,7 @@ Production callers must set them explicitly, as `cmd/registry` does. With
 `Users` set, the zero value of `AnonymousPull` (false) requires auth for
 everything; `cmd/registry` defaults the flag to true.
 
-### 6.6 Cancellation and shutdown (R2)
+### 6.7 Cancellation and shutdown (R2)
 
 - `context.Context` flows from the request (`r.Context()`) through services
   (`QueryContext`, `ExecContext`, `BeginTx`) and the storage operations that
@@ -334,9 +387,16 @@ everything; `cmd/registry` defaults the flag to true.
   cancelled" in the API's format and log at info level.
 - Cancelled writes are atomic: `PutManifest` rolls back (D7); a cancelled
   `Put` commits nothing and removes its temp file (F3). A cancelled `Append`
-  leaves the session's file in an unknown state relative to its DB offset.
+  leaves the session file truncated at an unknown offset relative to the DB
+  row: the session survives and a later PATCH resumes from the DB-recorded
+  offset, overwriting any stale tail bytes; if the stale tail causes the
+  final `PUT` digest to mismatch, the server returns 400 and destroys the
+  session (the client must start a new upload).
 - Upload-session cleanup (`discardUpload`) uses `context.WithoutCancel`, so a
-  finished session is discarded even if its request was cancelled.
+  finished session is discarded even if its request was cancelled. `SaveBlob`
+  similarly uses `context.WithoutCancel` after a successful blob commit
+  (`PutVerified` or `PutAt`), so a client disconnect between the file rename
+  and the DB write cannot leave a blob on disk with no DB row.
 - **GC** checks the context before the mark phase, before each blob and
   before each expired upload, and returns an error wrapping `ctx.Err()`.
   Deletions already made stay; every step is idempotent, so the next run
@@ -356,7 +416,7 @@ everything; `cmd/registry` defaults the flag to true.
 - **Startup:** `db.Open(ctx, …)` uses the signal context; an interrupted
   migration rolls back its transaction.
 
-### 6.7 Observability (R3)
+### 6.8 Observability (R3)
 
 - **Logging:** `log/slog` only. `cmd/registry` installs the logger built by
   `internal/logging` with `slog.SetDefault`; packages log with
@@ -365,7 +425,9 @@ everything; `cmd/registry` defaults the flag to true.
   `upload_id`). Levels: server faults `error`; rejected credentials and
   degraded readiness `warn`; lifecycle, cancellations, GC summary,
   migrations `info`; per-item detail (each GC deletion) `debug`. Never log
-  query strings, bodies, `Authorization`, or passwords.
+  query strings, bodies, `Authorization`, or passwords. `remote_addr` is the
+  direct TCP peer; behind a TLS-terminating proxy it will be the proxy's
+  address, not the original client.
 - **Middleware order** (`registry.New`, outermost first):
   `AbortReadsOnCancel` (needs the server's own writer) → `RequestID` →
   `AccessLog(observer)` → `Recover` → CSRF → `RequireAuth` → routes.
@@ -383,7 +445,7 @@ everything; `cmd/registry` defaults the flag to true.
   status code, GC result. Never repository names, tags, digests or users.
   Manifest push/pull counts are HTTP request series, not separate metrics.
 
-### 6.8 Resource limits (R6)
+### 6.9 Resource limits (R6)
 
 - **Usage accounting:** `storage.Usage`, shared by both stores
   (`storage.WithUsage`), counts the files under `data/blobs/` (including
@@ -399,8 +461,10 @@ everything; `cmd/registry` defaults the flag to true.
   until GC frees space. A warning is logged once when usage crosses 90% and
   re-armed below it.
 - **Known drift:** two writers committing the same digest at the same instant
-  both rename, so one file's bytes stay counted. The count can only be too
-  high; a restart recomputes it.
+  both rename, so one file's bytes stay counted. The count is never lower than
+  the bytes on disk (it can be slightly higher); a restart recomputes it. The
+  excess counts against the quota but does not prevent reads or cause data
+  loss.
 - **Max blob size** is enforced in `handlers` (`limitBody`): up front from
   `Content-Length`, then by a reader that fails on the first byte past the
   limit (offset included for chunked uploads). Mounts copy nothing and are
@@ -452,33 +516,41 @@ unless the CI runner uses it (the job logs which store it tested).
 
 Severity: **C** = data loss, security or core feature broken; **H** = spec
 violation or wrong results; **M** = robustness or maintainability.
+Status: **Fixed** = resolved and regression-tested; **Open** = not yet addressed.
 
-| # | Sev | Finding | Resolution |
-|---|---|---|---|
-| 1 | C | Repository names containing `/` (`library/nginx`) returned 404 on **every** route: chi `{name:.+}` cannot span segments | Slash-aware wildcard dispatcher (`routing.go`), §4 |
-| 2 | C | `manifests.digest` was a global PK: pushing the same image to a second repo moved it out of the first (404 by digest, failed deletes, dangling tags) | Migration 002: composite PK/FK plus cascades |
-| 3 | C | GC marked every blob that had a DB row, and every pushed blob has one, so GC never collected anything; it also never removed DB rows | Mark only manifest references; delete file and row; grace period; dry-run |
-| 4 | C | Web UI: all pages shared one template set, so every page rendered the tag page's content | Per-page template sets |
-| 5 | C | Stored XSS: manifest `mediaType` was echoed as `Content-Type` (e.g. `text/html`) on the UI's origin | Media type allow-list plus `nosniff` |
-| 6 | H | Digests were not validated: short digests panicked (500); crafted digests reached filesystem paths | `oci.ValidDigest` at the boundary and inside `blobPath` |
-| 7 | H | Manifest PUT accepted non-JSON, unknown blob references, and a digest reference that didn't match the content | `ParseManifest` + `PutManifest` checks (D5–D8) |
-| 8 | H | Manifest and tag writes were separate statements (partial writes possible) | Single transaction |
-| 9 | H | Monolithic push with a wrong digest still stored the blob | `PutVerified` (verify, then commit) |
-| 10 | H | Repository names were never validated | `NAME_INVALID` |
-| 11 | H | `DELETE` of an unknown upload returned 204; uploads weren't scoped to their repo | 404; `GetRepoUpload` |
-| 12 | H | DB errors reported as 404; internal error text leaked to clients | Sentinel errors, generic 5xx bodies |
-| 13 | H | HTMX: delete buttons swapped raw JSON into the page; the tag-delete button had conflicting `hx-delete`/`hx-get`; row ids with `/` broke selectors | `hx-swap="delete"`, `closest tr`, GC HTML fragment |
-| 14 | H | `make clean` deleted `./data` (all registry content) | `clean` keeps data; `clean-data` asks first |
-| 15 | H | GC racing a manifest push could delete newly referenced blobs | `gcLock` RWMutex |
-| 16 | M | No `http.Server` timeouts, no graceful shutdown, `RealIP` trusted spoofable headers | `HTTPServer()` with timeouts, signal handling, `RealIP` removed |
-| 17 | M | Per-digest `sync.Map` mutexes leaked memory forever (and weren't needed) | Removed; rely on atomic rename |
-| 18 | M | Dashboard did N+1 queries and ignored errors | `ListRepositorySummaries` single query |
-| 19 | M | Unparsed `Content-Range`, unsynchronised concurrent PATCH | Strict parsing, per-session lock |
-| 20 | M | Missing spec features: `_catalog`, tag pagination, blob mount, Range GETs, tag delete via manifests | Implemented |
-| 21 | M | `regctl`: GC output tied to Go field names, no digest refs, trailing-slash URLs | snake_case JSON, `repo@digest`, `gc -dry-run`, URL normalisation |
-| 22 | M | Runtime DB files committed to git | `data/` ignored and untracked |
-| 23 | M | Dead code (`var _ = hex…`, unused fields), `err ==` comparisons | Removed; `errors.Is` |
-| 24 | H | GET/HEAD/DELETE of a malformed tag (e.g. `.INVALID_MANIFEST_NAME`) returned 400 instead of 404; failed 3 OCI conformance specs (found by R7) | 404 `MANIFEST_UNKNOWN` for reads and deletes; PUT stays 400 |
+**MVP gate status: not met.** Defects #25, #26, and #27 are fixed. No other
+open C or H defects remain in §9. The gate requires R1, R2, and R7 to be done
+(all marked Done in §10) and `make check` to pass. Verify before marking met.
+
+| # | Sev | Status | Finding | Resolution |
+|---|---|---|---|---|
+| 1 | C | Fixed | Repository names containing `/` (`library/nginx`) returned 404 on **every** route: chi `{name:.+}` cannot span segments | Slash-aware wildcard dispatcher (`routing.go`), §4 |
+| 2 | C | Fixed | `manifests.digest` was a global PK: pushing the same image to a second repo moved it out of the first (404 by digest, failed deletes, dangling tags) | Migration 002: composite PK/FK plus cascades |
+| 3 | C | Fixed | GC marked every blob that had a DB row, and every pushed blob has one, so GC never collected anything; it also never removed DB rows | Mark only manifest references; delete file and row; grace period; dry-run |
+| 4 | C | Fixed | Web UI: all pages shared one template set, so every page rendered the tag page's content | Per-page template sets |
+| 5 | C | Fixed | Stored XSS: manifest `mediaType` was echoed as `Content-Type` (e.g. `text/html`) on the UI's origin | Media type allow-list plus `nosniff` |
+| 6 | H | Fixed | Digests were not validated: short digests panicked (500); crafted digests reached filesystem paths | `oci.ValidDigest` at the boundary and inside `blobPath` |
+| 7 | H | Fixed | Manifest PUT accepted non-JSON, unknown blob references, and a digest reference that didn't match the content | `ParseManifest` + `PutManifest` checks (D5–D8) |
+| 8 | H | Fixed | Manifest and tag writes were separate statements (partial writes possible) | Single transaction |
+| 9 | H | Fixed | Monolithic push with a wrong digest still stored the blob | `PutVerified` (verify, then commit) |
+| 10 | H | Fixed | Repository names were never validated | `NAME_INVALID` |
+| 11 | H | Fixed | `DELETE` of an unknown upload returned 204; uploads weren't scoped to their repo | 404; `GetRepoUpload` |
+| 12 | H | Fixed | DB errors reported as 404; internal error text leaked to clients | Sentinel errors, generic 5xx bodies |
+| 13 | H | Fixed | HTMX: delete buttons swapped raw JSON into the page; the tag-delete button had conflicting `hx-delete`/`hx-get`; row ids with `/` broke selectors | `hx-swap="delete"`, `closest tr`, GC HTML fragment |
+| 14 | H | Fixed | `make clean` deleted `./data` (all registry content) | `clean` keeps data; `clean-data` asks first |
+| 15 | H | Fixed | GC racing a manifest push could delete newly referenced blobs | `gcLock` RWMutex |
+| 16 | M | Fixed | No `http.Server` timeouts, no graceful shutdown, `RealIP` trusted spoofable headers | `HTTPServer()` with timeouts, signal handling, `RealIP` removed |
+| 17 | M | Fixed | Per-digest `sync.Map` mutexes leaked memory forever (and weren't needed) | Removed; rely on atomic rename |
+| 18 | M | Fixed | Dashboard did N+1 queries and ignored errors | `ListRepositorySummaries` single query |
+| 19 | M | Fixed | Unparsed `Content-Range`, unsynchronised concurrent PATCH | Strict parsing, per-session lock |
+| 20 | M | Fixed | Missing spec features: `_catalog`, tag pagination, blob mount, Range GETs, tag delete via manifests | Implemented |
+| 21 | M | Fixed | `regctl`: GC output tied to Go field names, no digest refs, trailing-slash URLs | snake_case JSON, `repo@digest`, `gc -dry-run`, URL normalisation |
+| 22 | M | Fixed | Runtime DB files committed to git | `data/` ignored and untracked |
+| 23 | M | Fixed | Dead code (`var _ = hex…`, unused fields), `err ==` comparisons | Removed; `errors.Is` |
+| 24 | H | Fixed | GET/HEAD/DELETE of a malformed tag (e.g. `.INVALID_MANIFEST_NAME`) returned 400 instead of 404; failed 3 OCI conformance specs (found by R7) | 404 `MANIFEST_UNKNOWN` for reads and deletes; PUT stays 400 |
+| 25 | C | Fixed | `DELETE blob` was global: it deleted the shared file without checking whether other repositories still reference the digest, silently corrupting them | Endpoint now returns 405 `UNSUPPORTED`; GC (`POST /api/gc`) is the only reclaimer (§5.2, `handlers/registry.go`) |
+| 26 | H | Fixed | File/row split: if the request context was cancelled between a successful blob commit (`PutVerified` / `PutAt`) and the subsequent `SaveBlob` DB write, the blob landed on disk with no DB row, making it invisible to GC mark and stranding the bytes until the next GC disk walk | `SaveBlob` now uses `context.WithoutCancel` at both call sites (`handlers/registry.go`) |
+| 27 | H | Fixed | GC grace period did not protect dedup re-uploads or cross-repo mounts: a blob already on disk had its `mtime` unchanged, so GC could sweep it between the client's upload and manifest push | `FilesystemBlobStore.commit` now calls `os.Chtimes` on dedup to refresh `mtime`; mount path calls the new `Touch` method before returning 201 (`storage/blob.go`, `handlers/registry.go`) |
 
 ---
 
@@ -486,7 +558,7 @@ violation or wrong results; **M** = robustness or maintainability.
 
 Ordered by priority. Each item lists its acceptance criteria.
 
-**R1 — Authentication (high). Done** (November 2026; see §6.3 for the
+**R1 — Authentication (high). Done** (November 2026; see §6.4 for the
 implemented design, which uses Basic auth without a token server).
 Original item: optional static bearer token or htpasswd
 basic auth for `/v2` writes and all of `/api` and `/ui` mutations, following the
@@ -495,7 +567,7 @@ UI POSTs (SameSite cookie + token, or require a custom header that htmx sends).
 *Accept:* `docker login` works; unauthenticated push gets 401 `UNAUTHORIZED`;
 pull stays anonymous unless configured otherwise.
 
-**R2 — Context propagation (high). Done** (November 2026; see §6.6).
+**R2 — Context propagation (high). Done** (November 2026; see §6.7).
 Original item: thread `context.Context` from the request
 through services (`QueryContext`, `ExecContext`, `BeginTx`) so cancelled
 requests stop DB work and shutdown can drain cleanly. Then re-enable the
@@ -503,11 +575,11 @@ requests stop DB work and shutdown can drain cleanly. Then re-enable the
 in-flight GC.
 
 **R3 — Structured logging and observability (medium). Done** (November
-2026; see §6.7). Original item: move to `log/slog`
+2026; see §6.8). Original item: move to `log/slog`
 with request IDs (the `RequestID` middleware is already present); add
 `/healthz` and optional Prometheus metrics (push/pull counts, bytes, GC stats).
 
-**R4 — Vendor htmx (medium). Done** (November 2026; see §6.4).
+**R4 — Vendor htmx (medium). Done** (November 2026; see §6.5).
 Original item: embed `htmx.min.js` under `web/static/js/` and
 drop the unpkg dependency, so the UI works offline (matching the
 single-binary goal). *Accept:* the UI works with no network access.
@@ -517,7 +589,7 @@ Original item: have handlers and services depend on
 `storage.BlobStore` and a metadata interface rather than concrete types, to
 allow fakes in unit tests and alternative backends.
 
-**R6 — Resource limits (medium). Done** (November 2026; see §6.8).
+**R6 — Resource limits (medium). Done** (November 2026; see §6.9).
 Original item: configurable maximum blob size and total
 `data/` quota; reject with 413 `SIZE_INVALID`. Streaming uploads should abort
 early.
@@ -535,10 +607,21 @@ manifests not referenced by an index), and optional scheduled GC
 (`-gc-interval`). Must not delete referrers (signatures, SBOMs)
 whose `subject` is still alive (see S4).
 
-**R10 — Per-repository blob links (low).** Today any repository can read any
-blob by digest (blobs are global). Add a `repository_blobs` link table
-populated on upload/mount. Required before R1 becomes meaningful for
-per-repo access control.
+**R10 — Per-repository blob links (low).** Today any authenticated user can
+read any blob by digest across all repositories (blobs are global, §1). This
+item has two separable parts that must be sequenced:
+
+1. **Blob link table:** add a `repository_blobs(repository_id, digest)` join
+   table, populated on upload and mount, so the registry knows which
+   repositories claim a blob. This unblocks per-repo read authorization and
+   gives S2's uniqueness calculation a stable foundation.
+2. **Per-repo authorization:** gate blob reads on repository membership using
+   the link table. This is a breaking change to the current anonymous-read
+   model and requires explicit scope decisions (read vs. write roles, public
+   vs. private repos).
+
+Neither part is in scope until R1 (authentication) is proven stable in
+production. R10 part 1 is a prerequisite for R10 part 2.
 
 **R11 — Manifest content negotiation (low).** Honour `Accept` for clients that
 cannot handle OCI indexes (return 404 `MANIFEST_UNKNOWN` instead of an index
